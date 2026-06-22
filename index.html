@@ -892,7 +892,7 @@ function render() {
   displayProgram.bind();
   gl.uniform1i(displayProgram.uniforms.uTexture, dye.read.attach(0));
   gl.uniform1i(displayProgram.uniforms.uBloom, bloom0.attach(1));
-  gl.uniform1f(displayProgram.uniforms.uBloomI, theme.bloom * fx.glow);
+  gl.uniform1f(displayProgram.uniforms.uBloomI, theme.bloom * fx.glow * (1 + audio.beatFlash * 0.7));
   gl.uniform3f(displayProgram.uniforms.uBg, theme.bg[0], theme.bg[1], theme.bg[2]);
   gl.uniform1i(displayProgram.uniforms.uSym, symMode);
   gl.uniform1f(displayProgram.uniforms.uAspect, canvas.width / Math.max(1, canvas.height));
@@ -951,8 +951,8 @@ const audio = {
   ctx: null, analyser: null, data: null, source: null, el: null, micStream: null,
   mode: null, playing: false,
   bass: 0, mid: 0, treble: 0, level: 0,
-  bassFast: 0, bassSlow: 0, beat: 0, centroid: 0.5, hue: 0.6,
-  beatCooldown: 0,
+  bassAvg: 0, bassPrev: 0, beatFlash: 0, beat: 0, centroid: 0.5, hue: 0.6,
+  lastBeatT: 0,
 };
 
 function ensureCtx() {
@@ -961,7 +961,7 @@ function ensureCtx() {
     audio.ctx = new AC();
     audio.analyser = audio.ctx.createAnalyser();
     audio.analyser.fftSize = 1024;
-    audio.analyser.smoothingTimeConstant = 0.78;
+    audio.analyser.smoothingTimeConstant = 0.6; // lower = snappier transients for beat detection
     audio.data = new Uint8Array(audio.analyser.frequencyBinCount); // 512
   }
   if (audio.ctx.state === 'suspended') audio.ctx.resume();
@@ -1190,15 +1190,22 @@ function updateAudio(dt) {
   audio.bass = bass; audio.mid = mid; audio.treble = treble; audio.level = level;
   audio.centroid = audio.centroid * 0.9 + centroid * 0.1;
 
-  // beat detection on bass envelope
-  audio.bassFast = Math.max(bass, audio.bassFast * 0.85);
-  audio.bassSlow = audio.bassSlow * 0.96 + bass * 0.04;
-  audio.beatCooldown -= dt;
+  // beat detection: fire on a bass ONSET — a sharp rise above the adaptive baseline.
+  // Refractory is wall-clock (ctx time) so it's robust to frame-rate jitter.
+  const bNow = bass;
+  audio.bassAvg += (bNow - audio.bassAvg) * 0.05;          // slow baseline (~0.3s) so kicks stand out
+  const nowT = audio.ctx ? audio.ctx.currentTime : 0;
   audio.beat = 0;
-  if (audio.bassFast > audio.bassSlow * 1.45 && audio.bassFast > 0.22 && audio.beatCooldown <= 0) {
-    audio.beat = audio.bassFast;
-    audio.beatCooldown = 0.11;
+  if (bNow > audio.bassAvg * 1.35 &&                        // above local average
+      (bNow - audio.bassPrev) > 0.010 &&                    // genuinely rising (real transient)
+      bNow > 0.08 &&                                        // not noise in silence
+      (nowT - audio.lastBeatT) > 0.11) {                    // refractory (~max 540 BPM)
+    audio.beat = Math.min(1, 0.45 + (bNow - audio.bassAvg) * 2.6);
+    audio.lastBeatT = nowT;
+    audio.beatFlash = 1;
   }
+  audio.bassPrev = bNow;
+  audio.beatFlash = Math.max(0, audio.beatFlash - dt * 5);  // quick decay for a synced throb
 
   // drifting hue, nudged by spectral brightness
   audio.hue = (audio.hue + dt * (0.02 + audio.level * 0.08)) % 1;
